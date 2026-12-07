@@ -86,6 +86,18 @@ class MVTLayer {
         return canvasAndFeatures ? canvasAndFeatures.canvas : null;
     }
 
+    setTileCanvas(tileContext) {
+        const canvasAndFeatures = this._canvasAndMVTFeatures[tileContext.id];
+        if (!canvasAndFeatures) return;
+
+        canvasAndFeatures.canvas = tileContext.canvas;
+        const context2d = tileContext.canvas.getContext('2d');
+        for (const feature of canvasAndFeatures.features) {
+            const tile = feature.getTile(tileContext);
+            if (tile.context2d) tile.context2d = context2d;
+        }
+    }
+
     getStyle(feature) {
         return typeof this.style === 'function' ? this.style(feature) : this.style;
     }

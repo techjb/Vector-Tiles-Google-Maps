@@ -57,7 +57,7 @@ class MVTSource {
         this._customDraw = options.customDraw || false;
 
         this.mVTLayers = [];  //Keep a list of the layers contained in the PBFs        
-        this._tilesDrawn = Object.create(null); //  List of tiles drawn  (when cache enabled)
+        this._tilesDrawn = Object.create(null); // Cached tile data and detached renderings
         this._visibleTiles = Object.create(null); // tiles currently in the viewport        
         this._selectedFeatures = Object.create(null); // list of selected features
         this.loadedTilesLen = 0; // total number of loaded tiles
@@ -109,19 +109,34 @@ class MVTSource {
     }
 
     _setVisibleTile(tileContext) {
+        var previous = this._visibleTiles[tileContext.id];
+        if (previous && previous !== tileContext) previous.released = true;
         tileContext.released = false;
         this._visibleTiles[tileContext.id] = tileContext;
         this._updateLoadedTiles();
     }
 
     drawTile(coord, zoom, ownerDocument) {
-        var id = this.getTileId(zoom, coord.x, coord.y);
-        var tileContext = this._tilesDrawn[id];
-        if (tileContext) {
+        var tileContext = this._createTileContext(coord, zoom, ownerDocument);
+        var cached = this._tilesDrawn[tileContext.id];
+        if (cached) {
+            tileContext.canvas.getContext('2d').drawImage(cached.rendering, 0, 0);
+            tileContext.vectorTile = cached.vectorTile;
+            tileContext.parentId = cached.parentId;
+            tileContext.loaded = true;
+            for (var key in this.mVTLayers) {
+                this.mVTLayers[key].setTileCanvas(tileContext);
+            }
             return tileContext;
         }
 
-        tileContext = this._createTileContext(coord, zoom, ownerDocument);
+        var pending = this._visibleTiles[tileContext.id];
+        if (this._cache && pending && pending.loading) {
+            // The pending request can draw directly into the latest canvas.
+            pending.canvas = tileContext.canvas;
+            pending.ownerDocument = ownerDocument;
+            return pending;
+        }
         this._loadTile(tileContext);
         return tileContext;
     }
@@ -134,6 +149,7 @@ class MVTSource {
         return {
             id: id,
             canvas: canvas,
+            ownerDocument: ownerDocument,
             zoom: zoom,
             tileSize: this._tileSize,
             parentId: parentId
@@ -342,7 +358,13 @@ class MVTSource {
 
     _setTileDrawn(tileContext) {
         if (!this._cache) return;
-        this._tilesDrawn[tileContext.id] = tileContext;
+        var rendering = this._createCanvas(tileContext.ownerDocument, tileContext.id);
+        rendering.getContext('2d').drawImage(tileContext.canvas, 0, 0);
+        this._tilesDrawn[tileContext.id] = {
+            rendering: rendering,
+            vectorTile: tileContext.vectorTile,
+            parentId: tileContext.parentId
+        };
     }
 
     deleteTileDrawn(id) {
@@ -369,8 +391,6 @@ class MVTSource {
             }
         }
         tileContext.vectorTile = vectorTile;
-        this._drawDebugInfo(tileContext);
-        this._setTileDrawn(tileContext);
     }
 
     _drawVectorTileLayer(vectorTileLayer, key, tileContext) {
@@ -642,6 +662,8 @@ class MVTSource {
         }
         this.clearTile(tileContext.canvas);
         this._drawVectorTile(tileContext.vectorTile, tileContext);
+        this._drawDebugInfo(tileContext);
+        this._setTileDrawn(tileContext);
     }
 
     clearTile(canvas) {

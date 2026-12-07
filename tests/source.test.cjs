@@ -104,8 +104,11 @@ test('releaseTile discards pending drawing and completed cached tiles can be reu
     env.source.getTile({ x: 1, y: 1 }, 5, env.document);
     await env.source.tileLoaded();
     const cached = env.source._visibleTiles['5:1:1'].canvas;
+    const data = env.source._visibleTiles['5:1:1'].vectorTile;
     env.source.releaseTile(cached);
-    assert.equal(env.source.getTile({ x: 1, y: 1 }, 5, env.document), cached);
+    assert.notEqual(env.source.getTile({ x: 1, y: 1 }, 5, env.document), cached);
+    assert.equal(env.source._visibleTiles['5:1:1'].vectorTile, data);
+    assert.equal(env.calls.length, 2);
 });
 
 test('supports maxZoom zero and clamps configured maxZoom to the archive', async () => {
@@ -116,6 +119,23 @@ test('supports maxZoom zero and clamps configured maxZoom to the archive', async
     const clamped = setup({ options: { sourceMaxZoom: 18 } });
     await clamped.source._sourceReady;
     assert.equal(clamped.source._sourceMaxZoom, 14);
+});
+
+test('a replacement canvas can finish an already pending cached tile request', async () => {
+    const pending = deferred();
+    const { source, document, calls } = setup({ getTile: () => pending.promise, options: { cache: true } });
+    const coord = { x: 1, y: 1 };
+    const original = source.getTile(coord, 5, document);
+    await tick();
+    const replacement = source.getTile(coord, 5, document);
+    source.releaseTile(original);
+    pending.resolve({ data: new ArrayBuffer(0) });
+    await source.tileLoaded();
+    assert.notEqual(replacement, original);
+    assert.equal(source._visibleTiles[replacement.id].canvas, replacement);
+    assert.ok(source._visibleTiles[replacement.id].vectorTile);
+    assert.equal(source.loadedTilesLen, 1);
+    assert.equal(calls.length, 1);
 });
 
 test('legacy PBF URLs still use XMLHttpRequest and support reloads', async () => {
@@ -205,3 +225,62 @@ test('all example scripts parse and census demos use S3 without Mapbox dependenc
     }
     assert.equal(censusExamples, 10);
 });
+for (const requestFirst of [true, false]) {
+    test(`cached tile stays interactive when ${requestFirst ? 'requested before release' : 'released before request'}`, async () => {
+        let draws = 0;
+        const { source, document, map, sandbox, calls } = setup({
+            options: { cache: true, customDraw() { draws++; } }
+        });
+        const coord = { x: 16, y: 16 };
+        const latLng = { lat: () => -1, lng: () => 1 };
+        sandbox.MERCATOR.fromLatLngToTilePoint = () => ({ x: 128, y: 128 });
+        const tile = { layers: { listings: { parsedFeatures: [{
+            extent: 4096, type: 1, properties: { id: 'listing' },
+            coordinates: [[{ x: 2048, y: 2048 }]]
+        }] } } };
+        source._xhrResponseOk = tileContext => source._drawVectorTile(tile, tileContext);
+
+        function hit(method, canvas, options = {}) {
+            let feature;
+            source[method]({ pixel: { x: 128, y: 128 }, latLng }, event => {
+                assert.equal(event.tileContext.canvas, canvas);
+                feature = event.feature;
+            }, options);
+            return feature;
+        }
+
+        const original = source.getTile(coord, map.zoom, document);
+        await source.tileLoaded();
+        const feature = hit('onClick', original, { setSelected: true });
+        assert.equal(feature.featureId, 'listing');
+        assert.equal(feature.selected, true);
+        const selectedDraws = draws;
+
+        if (!requestFirst) source.releaseTile(original);
+        const copies = [];
+        const replacementCanvas = { getContext: () => ({ drawImage: (...args) => copies.push(args) }) };
+        const replacementDocument = { createElement: () => replacementCanvas };
+        const replacement = source.getTile(coord, map.zoom, replacementDocument);
+        if (requestFirst) source.releaseTile(original);
+
+        assert.equal(hit('onClick', replacement), feature);
+        assert.equal(hit('onMouseHover', replacement), feature);
+        assert.notEqual(replacement, original);
+        assert.equal(replacement, replacementCanvas);
+        assert.equal(source.mVTLayers.listings.getCanvas(replacement.id), replacement);
+        assert.deepEqual(copies, [[source._tilesDrawn[replacement.id].rendering, 0, 0]]);
+        assert.notEqual(copies[0][0], original);
+        assert.equal(feature.selected, true);
+        assert.equal(source.getSelectedFeatures()[0], feature);
+        assert.equal(source._visibleTiles[replacement.id].vectorTile, tile);
+        assert.equal(source.loadedTilesLen, 1);
+        assert.equal(calls.length, 1);
+        assert.equal(draws, selectedDraws);
+
+        source.releaseTile(replacement);
+        assert.equal(source._visibleTiles[replacement.id], undefined);
+        assert.equal(source.loadedTilesLen, 0);
+        assert.equal(hit('onClick', replacement), undefined);
+        assert.equal(hit('onMouseHover', replacement), undefined);
+    });
+}
